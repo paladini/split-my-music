@@ -104,7 +104,8 @@ def test_job_lifecycle_creates_zip_and_cleans_temp_dirs(tmp_path):
     deadline = time.time() + 5
     while time.time() < deadline:
         current = manager.get_job(job_id)
-        if current["status"] in {"completed", "failed"}:
+        cleanup_finished = not (job_dir / "input").exists() and not (job_dir / "work").exists()
+        if current["status"] in {"completed", "failed"} and cleanup_finished:
             break
         time.sleep(0.05)
 
