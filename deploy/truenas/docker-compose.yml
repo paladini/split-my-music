@@ -1,12 +1,19 @@
-# TrueNAS SCALE / NAS template (CPU). Build the image first or point `image:` to your registry.
-# GPU: also add the override file next to it (docker-compose.gpu.yml) and an image built from Dockerfile.gpu.
+# TrueNAS SCALE / NAS template (CPU). Set IMAGE_TAG and API_IMAGE_TAG to compatible releases.
+# GPU: also apply docker-compose.gpu.yml to select the GPU backend image.
 services:
+  api:
+    image: paladini/split-my-music-api:${API_IMAGE_TAG:-latest}
+    volumes:
+      - /mnt/tank/apps/split-my-music/models:/data/models
+      - /mnt/tank/apps/split-my-music/jobs:/data/jobs
+    restart: unless-stopped
+
   split-my-music:
     image: paladini/split-my-music:${IMAGE_TAG:-latest}
     container_name: split-my-music
     ports:
-      - "7860:7860"
-    volumes:
-      - /mnt/tank/apps/split-my-music/models:/data/models
-      - /mnt/tank/apps/split-my-music/jobs:/data/jobs
+      - "7860:3000"
+    depends_on:
+      api:
+        condition: service_healthy
     restart: unless-stopped

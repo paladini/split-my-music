@@ -1,0 +1,35 @@
+[project]
+name = "split-my-music"
+version = "0.1.0"
+description = "Self-hosted AI audio separation web application"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.165.2",
+    "uvicorn[standard]>=0.56.0",
+    "python-multipart>=0.0.34",
+    "jinja2>=3.1.6",
+    "soundfile>=0.14.0",
+    "audioread>=3.1.0",
+    "audio-separator>=0.49.1",
+    "httpx2>=2.18.1",
+    "onnxruntime>=1.32.0",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "torch",
+    "torchvision",
+]
+gpu = [
+    "torch",
+    "torchvision",
+    "audio-separator[gpu]>=0.49.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.uv]
+package = false

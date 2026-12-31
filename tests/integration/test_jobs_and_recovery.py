@@ -38,6 +38,10 @@ def _make_settings(tmp_path: Path, **overrides) -> Settings:
     return Settings(**defaults)
 
 
+def _sufficient_disk_usage(_path: Path):
+    return shutil._ntuple_diskusage(total=10**10, used=0, free=10**10)
+
+
 class _ControlledEngine:
     def __init__(self, delay_seconds: float = 0.0, fail_exc: Exception | None = None):
         self.delay_seconds = delay_seconds
@@ -85,7 +89,7 @@ def _dummy_input(manager: JobManager, filename: str = "track.wav"):
 def test_job_lifecycle_creates_zip_and_cleans_temp_dirs(tmp_path):
     settings = _make_settings(tmp_path)
     engine = _ControlledEngine()
-    manager = JobManager(settings=settings, engine=engine)
+    manager = JobManager(settings=settings, engine=engine, disk_usage_fn=_sufficient_disk_usage)
 
     job_id, job_dir, input_path, meta = _dummy_input(manager)
     job = manager.enqueue_job(
@@ -125,10 +129,45 @@ def test_job_lifecycle_creates_zip_and_cleans_temp_dirs(tmp_path):
     manager.shutdown()
 
 
+def test_active_job_elapsed_time_is_derived_from_persisted_creation_time(tmp_path, monkeypatch):
+    settings = _make_settings(tmp_path)
+    manager = JobManager(
+        settings=settings,
+        engine=_ControlledEngine(),
+        disk_usage_fn=_sufficient_disk_usage,
+    )
+    job_id = "aaaa1111bbbb"
+    job_dir = settings.jobs_dir / job_id
+    job_dir.mkdir()
+    created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    (job_dir / "job.json").write_text(
+        json.dumps(
+            {
+                "id": job_id,
+                "status": "separating",
+                "created_at": created_at.isoformat(),
+                "elapsed_seconds": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    clock = {"now": created_at + timedelta(seconds=42.25)}
+    monkeypatch.setattr("src.core.jobs._utc_now", lambda: clock["now"])
+    first_read = manager.get_job(job_id)
+    assert first_read["elapsed_seconds"] == 42.25
+
+    clock["now"] += timedelta(seconds=3)
+    second_read = manager.get_job(job_id)
+    assert second_read["elapsed_seconds"] == 45.25
+    assert json.loads((job_dir / "job.json").read_text(encoding="utf-8"))["elapsed_seconds"] is None
+    manager.shutdown()
+
+
 def test_concurrency_queue_limit_and_disk_space_guard(tmp_path):
     settings = _make_settings(tmp_path, max_concurrent_jobs=1, max_queue_size=1)
     engine = _ControlledEngine(delay_seconds=5.0)
-    manager = JobManager(settings=settings, engine=engine)
+    manager = JobManager(settings=settings, engine=engine, disk_usage_fn=_sufficient_disk_usage)
 
     # Job 1 occupies the single active worker
     j1_id, j1_dir, j1_in, meta = _dummy_input(manager)
@@ -245,7 +284,11 @@ def test_startup_recovery_and_safe_retention_cleanup(tmp_path):
         encoding="utf-8",
     )
 
-    manager = JobManager(settings=settings, engine=_ControlledEngine())
+    manager = JobManager(
+        settings=settings,
+        engine=_ControlledEngine(),
+        disk_usage_fn=_sufficient_disk_usage,
+    )
     recovered = manager.recover_interrupted_jobs()
     assert recovered == 1
 
@@ -265,7 +308,7 @@ def test_startup_recovery_and_safe_retention_cleanup(tmp_path):
 def test_unexpected_engine_exception_does_not_leak_traceback(tmp_path):
     settings = _make_settings(tmp_path)
     engine = _ControlledEngine(fail_exc=RuntimeError("secret internal stack details C:\\secret\\path"))
-    manager = JobManager(settings=settings, engine=engine)
+    manager = JobManager(settings=settings, engine=engine, disk_usage_fn=_sufficient_disk_usage)
 
     job_id, job_dir, input_path, meta = _dummy_input(manager)
     manager.enqueue_job(

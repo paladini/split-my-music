@@ -285,11 +285,142 @@ class JobManager:
         )
         return manifest
 
+    def enqueue_batch_job(
+        self,
+        *,
+        job_id: str,
+        job_dir: Path,
+        items: list[dict[str, Any]],
+        batch_name: str,
+        model_spec: ModelSpec,
+        selected_outputs: list[str],
+        output_format: str,
+    ) -> dict[str, Any]:
+        """Persist a folder batch and schedule its files for sequential processing."""
+        now_iso = _utc_now_iso()
+        format_spec = get_output_format(output_format)
+        manifest: dict[str, Any] = {
+            "id": job_id,
+            "kind": "batch",
+            "status": "queued",
+            "stage": "queued",
+            "stage_message": "Queued for processing...",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "completed_at": None,
+            "elapsed_seconds": None,
+            "original_filename": batch_name,
+            "model": {
+                "id": model_spec.id,
+                "name": model_spec.name,
+                "architecture": model_spec.architecture,
+                "download_size_mb": model_spec.download_size_mb,
+                "cached_before_run": is_model_cached(model_spec, self.settings.model_cache_dir),
+            },
+            "selected_outputs": list(selected_outputs),
+            "output_format": format_spec.id,
+            "items": [
+                {
+                    **item,
+                    "status": "queued",
+                    "stage": "queued",
+                    "stage_message": "Waiting in the queue...",
+                    "elapsed_seconds": None,
+                    "files": [],
+                    "error": None,
+                }
+                for item in items
+            ],
+            "files": [],
+            "zip_filename": None,
+            "error": None,
+        }
+        self._write_manifest(job_dir, manifest)
+
+        with self._lock:
+            self._reserved_ids.discard(job_id)
+            self._queued_ids.add(job_id)
+
+        self._executor.submit(
+            self._run_batch_job,
+            job_id,
+            job_dir,
+            model_spec,
+            list(selected_outputs),
+            format_spec.id,
+        )
+        return manifest
+
+    def _process_input_file(
+        self,
+        *,
+        job_dir: Path,
+        input_path: Path,
+        safe_base_name: str,
+        model_spec: ModelSpec,
+        selected_outputs: list[str],
+        output_format: str,
+        metadata: AudioMetadata,
+        stage_callback: Callable[[str, str], None],
+    ) -> list[dict[str, Any]]:
+        work_dir = job_dir / "work"
+        output_dir = job_dir / "output"
+        prepared_input = prepare_audio_for_engine(input_path, work_dir, metadata)
+        produced = self.engine.run_separation(
+            model_spec=model_spec,
+            input_path=prepared_input,
+            work_dir=work_dir,
+            output_dir=output_dir,
+            safe_base_name=safe_base_name,
+            selected_outputs=selected_outputs,
+            output_format=output_format,
+            input_metadata=metadata,
+            stage_callback=stage_callback,
+        )
+        format_spec = get_output_format(output_format)
+        files_payload = []
+        for track_key in selected_outputs:
+            track_path = produced[track_key]
+            track_def = TRACK_DEFINITIONS[track_key]
+            files_payload.append(
+                {
+                    "id": track_key,
+                    "label": track_def.label,
+                    "description": track_def.description,
+                    "filename": track_path.name,
+                    "size_bytes": track_path.stat().st_size,
+                    "format": format_spec.id,
+                    "format_label": format_spec.short_label,
+                    "lossless": format_spec.lossless,
+                }
+            )
+        return files_payload
+
     def _update_stage(self, job_dir: Path, stage: str, message: str) -> None:
         data = self._read_manifest(job_dir)
         data["status"] = stage
         data["stage"] = stage
         data["stage_message"] = message
+        data["updated_at"] = _utc_now_iso()
+        self._write_manifest(job_dir, data)
+
+    def _update_batch_stage(
+        self,
+        job_dir: Path,
+        item_index: int,
+        stage: str,
+        message: str,
+    ) -> None:
+        data = self._read_manifest(job_dir)
+        item = data["items"][item_index]
+        item["status"] = stage
+        item["stage"] = stage
+        item["stage_message"] = message
+        data["status"] = stage
+        data["stage"] = stage
+        data["stage_message"] = (
+            f"File {item_index + 1} of {len(data['items'])}: {message}"
+        )
         data["updated_at"] = _utc_now_iso()
         self._write_manifest(job_dir, data)
 
@@ -309,32 +440,27 @@ class JobManager:
             self._queued_ids.discard(job_id)
             self._active_ids.add(job_id)
 
-        work_dir = job_dir / "work"
         output_dir = job_dir / "output"
         input_dir = job_dir / "input"
         format_spec = get_output_format(output_format)
 
         try:
-            self._update_stage(job_dir, "preparing", "Preparing audio stream...")
-            prepared_input = prepare_audio_for_engine(input_path, work_dir, metadata)
-
-            produced = self.engine.run_separation(
-                model_spec=model_spec,
-                input_path=prepared_input,
-                work_dir=work_dir,
-                output_dir=output_dir,
+            files_payload = self._process_input_file(
+                job_dir=job_dir,
+                input_path=input_path,
                 safe_base_name=safe_base_name,
+                model_spec=model_spec,
                 selected_outputs=selected_outputs,
                 output_format=format_spec.id,
-                input_metadata=metadata,
+                metadata=metadata,
                 stage_callback=lambda stage, msg: self._update_stage(job_dir, stage, msg),
             )
 
             zip_filename = f"{safe_base_name}_split_my_music.zip"
             zip_path = output_dir / zip_filename
             with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for track_key in selected_outputs:
-                    track_path = produced[track_key]
+                for file_info in files_payload:
+                    track_path = output_dir / file_info["filename"]
                     zf.write(track_path, arcname=track_path.name)
 
             if not zip_path.is_file() or zip_path.stat().st_size <= 0:
@@ -343,23 +469,6 @@ class JobManager:
                     user_message="Could not package the separated tracks into a ZIP archive.",
                     suggestion="Download the individual tracks or try running the separation again.",
                     status_code=500,
-                )
-
-            files_payload = []
-            for track_key in selected_outputs:
-                track_path = produced[track_key]
-                track_def = TRACK_DEFINITIONS[track_key]
-                files_payload.append(
-                    {
-                        "id": track_key,
-                        "label": track_def.label,
-                        "description": track_def.description,
-                        "filename": track_path.name,
-                        "size_bytes": track_path.stat().st_size,
-                        "format": format_spec.id,
-                        "format_label": format_spec.short_label,
-                        "lossless": format_spec.lossless,
-                    }
                 )
 
             elapsed = round(time.monotonic() - started_monotonic, 2)
@@ -392,10 +501,173 @@ class JobManager:
             )
         finally:
             shutil.rmtree(input_dir, ignore_errors=True)
-            shutil.rmtree(work_dir, ignore_errors=True)
+            shutil.rmtree(job_dir / "work", ignore_errors=True)
             with self._lock:
                 self._active_ids.discard(job_id)
                 self._queued_ids.discard(job_id)
+
+    def _run_batch_job(
+        self,
+        job_id: str,
+        job_dir: Path,
+        model_spec: ModelSpec,
+        selected_outputs: list[str],
+        output_format: str,
+    ) -> None:
+        started_monotonic = time.monotonic()
+        with self._lock:
+            self._queued_ids.discard(job_id)
+            self._active_ids.add(job_id)
+
+        output_dir = job_dir / "output"
+        try:
+            data = self._read_manifest(job_dir)
+            for index, item in enumerate(data["items"]):
+                input_path = job_dir / "input" / item["input_filename"]
+                item_started = time.monotonic()
+                try:
+                    self._update_batch_stage(job_dir, index, "preparing", "Preparing audio stream...")
+                    files_payload = self._process_input_file(
+                        job_dir=job_dir,
+                        input_path=input_path,
+                        safe_base_name=item["safe_base_name"],
+                        model_spec=model_spec,
+                        selected_outputs=selected_outputs,
+                        output_format=output_format,
+                        metadata=AudioMetadata(**item["input_metadata"]),
+                        stage_callback=lambda stage, message, item_index=index: self._update_batch_stage(
+                            job_dir, item_index, stage, message
+                        ),
+                    )
+                    data = self._read_manifest(job_dir)
+                    current_item = data["items"][index]
+                    current_item["status"] = "completed"
+                    current_item["stage"] = "completed"
+                    current_item["stage_message"] = "Separation completed."
+                    current_item["elapsed_seconds"] = round(time.monotonic() - item_started, 2)
+                    current_item["files"] = files_payload
+                    data["files"].extend(files_payload)
+                    data["updated_at"] = _utc_now_iso()
+                    self._write_manifest(job_dir, data)
+                except AppError as exc:
+                    for partial_output in (output_dir / item["safe_base_name"]).parent.glob(
+                        f"{item['safe_base_name']}*"
+                    ):
+                        partial_output.unlink(missing_ok=True)
+                    logger.warning(
+                        "Batch job %s file %d failed with AppError %s: %s",
+                        job_id,
+                        index + 1,
+                        exc.code,
+                        exc.user_message,
+                    )
+                    self._mark_batch_item_failed(job_dir, index, exc.to_dict(), item_started)
+                except Exception:
+                    for partial_output in (output_dir / item["safe_base_name"]).parent.glob(
+                        f"{item['safe_base_name']}*"
+                    ):
+                        partial_output.unlink(missing_ok=True)
+                    logger.exception("Unexpected error processing batch job %s file %d", job_id, index + 1)
+                    self._mark_batch_item_failed(
+                        job_dir,
+                        index,
+                        {
+                            "code": "PROCESSING_FAILED",
+                            "message": "An unexpected error occurred while separating this audio file.",
+                            "suggestion": "Try this file again or choose another audio file.",
+                        },
+                        item_started,
+                    )
+                finally:
+                    input_path.unlink(missing_ok=True)
+                    shutil.rmtree(job_dir / "work", ignore_errors=True)
+
+            data = self._read_manifest(job_dir)
+            if data["files"]:
+                batch_name = data["original_filename"]
+                zip_filename = f"{batch_name}_split_my_music.zip"
+                zip_path = output_dir / zip_filename
+                with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    for file_info in data["files"]:
+                        archive.write(output_dir / file_info["filename"], arcname=file_info["filename"])
+                if not zip_path.is_file() or zip_path.stat().st_size <= 0:
+                    raise AppError(
+                        code="EXPORT_FAILED",
+                        user_message="Could not package the separated folder files into a ZIP archive.",
+                        suggestion="Download individual tracks or try processing the folder again.",
+                        status_code=500,
+                    )
+                data["zip_filename"] = zip_filename
+
+            success_count = sum(item["status"] == "completed" for item in data["items"])
+            data["status"] = "completed" if success_count else "failed"
+            data["stage"] = "completed" if success_count else "failed"
+            data["stage_message"] = (
+                f"Completed {success_count} of {len(data['items'])} file(s)."
+                if success_count
+                else "All files in this folder failed to process."
+            )
+            data["updated_at"] = _utc_now_iso()
+            data["completed_at"] = data["updated_at"]
+            data["elapsed_seconds"] = round(time.monotonic() - started_monotonic, 2)
+            if not success_count:
+                data["error"] = {
+                    "code": "BATCH_FAILED",
+                    "message": "None of the files in this folder could be processed.",
+                    "suggestion": "Review the errors below, then try the folder again.",
+                }
+            self._write_manifest(job_dir, data)
+        except Exception:
+            logger.exception("Could not finish batch job %s", job_id)
+            self._mark_batch_job_failed(
+                job_dir,
+                {
+                    "code": "BATCH_EXPORT_FAILED",
+                    "message": "The folder was processed, but the final results could not be packaged.",
+                    "suggestion": "Download any available tracks individually or run the folder again.",
+                },
+                started_monotonic,
+            )
+        finally:
+            shutil.rmtree(job_dir / "input", ignore_errors=True)
+            shutil.rmtree(job_dir / "work", ignore_errors=True)
+            with self._lock:
+                self._active_ids.discard(job_id)
+                self._queued_ids.discard(job_id)
+
+    def _mark_batch_item_failed(
+        self,
+        job_dir: Path,
+        item_index: int,
+        error_dict: dict[str, str],
+        started_monotonic: float,
+    ) -> None:
+        data = self._read_manifest(job_dir)
+        item = data["items"][item_index]
+        item["status"] = "failed"
+        item["stage"] = "failed"
+        item["stage_message"] = error_dict.get("message", "Separation failed.")
+        item["elapsed_seconds"] = round(time.monotonic() - started_monotonic, 2)
+        item["files"] = []
+        item["error"] = error_dict
+        data["updated_at"] = _utc_now_iso()
+        self._write_manifest(job_dir, data)
+
+    def _mark_batch_job_failed(
+        self,
+        job_dir: Path,
+        error_dict: dict[str, str],
+        started_monotonic: float,
+    ) -> None:
+        data = self._read_manifest(job_dir)
+        data["status"] = "failed"
+        data["stage"] = "failed"
+        data["stage_message"] = error_dict.get("message", "Folder processing failed.")
+        data["updated_at"] = _utc_now_iso()
+        data["completed_at"] = data["updated_at"]
+        data["elapsed_seconds"] = round(time.monotonic() - started_monotonic, 2)
+        data["error"] = error_dict
+        self._write_manifest(job_dir, data)
 
     def _mark_job_failed(
         self,
@@ -423,7 +695,15 @@ class JobManager:
     def get_job(self, job_id: str) -> dict[str, Any]:
         """Load and return the current manifest for a job."""
         job_dir = self._validate_job_id(job_id)
-        return self._read_manifest(job_dir)
+        job = self._read_manifest(job_dir)
+        if job.get("status") in ACTIVE_STATUSES:
+            created_at = _parse_iso(job.get("created_at"))
+            if created_at is not None:
+                job["elapsed_seconds"] = round(
+                    max(0, (_utc_now() - created_at).total_seconds()),
+                    2,
+                )
+        return job
 
     def resolve_output_file(self, job_id: str, filename: str) -> tuple[Path, str]:
         """Resolve a verified output file path owned by a completed job."""
@@ -533,6 +813,12 @@ class JobManager:
                     "message": "This separation was interrupted because the server restarted while it was running.",
                     "suggestion": "Upload your audio file and start the separation again.",
                 }
+                for item in data.get("items", []):
+                    if item.get("status") in ACTIVE_STATUSES:
+                        item["status"] = "failed"
+                        item["stage"] = "failed"
+                        item["stage_message"] = data["error"]["message"]
+                        item["error"] = dict(data["error"])
                 self._write_manifest(child, data)
                 recovered += 1
 

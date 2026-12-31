@@ -3,11 +3,11 @@
 # Host needs: NVIDIA driver + NVIDIA Container Toolkit.
 
 services:
-  split-my-music:
+  api:
     build:
       context: .
       dockerfile: Dockerfile.gpu
-    image: paladini/split-my-music:gpu
+    image: paladini/split-my-music-api:gpu
     gpus: all
     environment:
       NVIDIA_VISIBLE_DEVICES: all

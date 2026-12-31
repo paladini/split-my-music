@@ -2,23 +2,24 @@
 # NOTE: this image has NOT been run on NVIDIA hardware by the maintainers yet (see README).
 FROM nvidia/cuda:13.5.0-cudnn-runtime-ubuntu22.04 AS builder
 
-ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
+ENV DEBIAN_FRONTEND=noninteractive UV_LINK_MODE=copy
 RUN apt-get update && apt-get install -y --no-install-recommends software-properties-common \
     && add-apt-repository -y ppa:deadsnakes/ppa \
     && apt-get update && apt-get install -y --no-install-recommends \
        python3.12 python3.12-venv python3.12-dev build-essential \
-    && rm -rf /var/lib/apt/lists/* \
-    && python3.12 -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-COPY requirements.txt .
+COPY pyproject.toml uv.lock ./
 # CUDA 13 PyTorch + torchvision first (cu132 wheels run on the CUDA 13.x base image via minor-version
 # compatibility), then everything except the CPU extra, then the GPU extra. onnxruntime-gpu >= 1.32 on PyPI
 # is built against CUDA 13 / cuDNN 9, so the base image must be CUDA 13.x for the CUDA provider to load.
-RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132 \
-    && grep -viE '^audio-separator' requirements.txt > /tmp/req.txt \
-    && pip install -r /tmp/req.txt \
-    && pip install "audio-separator[gpu]>=0.48.0"
+RUN uv venv --python python3.12 .venv \
+    && uv sync --locked --no-dev --extra gpu --no-install-project \
+    && uv pip install torch torchvision --python .venv/bin/python --index-url https://download.pytorch.org/whl/cu132 \
+    && uv pip install "audio-separator[gpu]>=0.49.1" --python .venv/bin/python \
+    && mv /build/.venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 
 FROM nvidia/cuda:13.5.0-cudnn-runtime-ubuntu22.04
 
@@ -46,8 +47,6 @@ COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
 COPY main.py ./
 COPY src ./src
-COPY static ./static
-COPY templates ./templates
 
 RUN mkdir -p /data/models /data/jobs
 VOLUME ["/data/models", "/data/jobs"]

@@ -11,23 +11,33 @@ permissions:
 
 env:
   DOCKERHUB_IMAGE: paladini/split-my-music
-  GHCR_IMAGE: ghcr.io/paladini/split-my-music
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-node@v6
         with:
-          python-version: "3.12"
-          cache: pip
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.14.0"
+          enable-cache: true
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1
+      - name: Build Next.js frontend
+        run: |
+          cd frontend
+          npm ci
+          npm run build
       - run: |
-          python -m pip install --upgrade pip
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.txt
-      - run: pytest -m "not real_model" -v
+          uv python install 3.12
+          uv sync --locked --extra cpu --group dev
+          uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: uv run pytest -m "not real_model" -v
 
   images:
     needs: test
@@ -36,11 +46,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: cpu
-            dockerfile: Dockerfile
+          - image: frontend
+            variant: frontend
+            dockerfile: frontend/Dockerfile
+            image_path: split-my-music
             suffix: ""
-          - variant: gpu
+          - image: api
+            variant: cpu
+            dockerfile: Dockerfile
+            image_path: split-my-music-api
+            suffix: ""
+          - image: api
+            variant: gpu
             dockerfile: Dockerfile.gpu
+            image_path: split-my-music-api
             suffix: "-gpu"
     steps:
       - uses: actions/checkout@v7
@@ -74,16 +93,17 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: |
-            ${{ env.GHCR_IMAGE }}
-            name=${{ env.DOCKERHUB_IMAGE }},enable=${{ steps.dh.outputs.enabled == 'true' }}
+            ghcr.io/paladini/${{ matrix.image_path }}
+            name=paladini/${{ matrix.image_path }},enable=${{ steps.dh.outputs.enabled == 'true' }}
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},suffix=${{ matrix.suffix }}
             type=semver,pattern={{major}}.{{minor}},suffix=${{ matrix.suffix }}
-            type=raw,value=latest,enable=${{ matrix.variant == 'cpu' }}
-            type=raw,value=${{ matrix.variant }}
+            type=raw,value=latest,enable=${{ matrix.variant == 'cpu' || matrix.variant == 'frontend' }}
+            type=raw,value=cpu,enable=${{ matrix.variant == 'cpu' }}
+            type=raw,value=gpu,enable=${{ matrix.variant == 'gpu' }}
           labels: |
-            org.opencontainers.image.title=Split My Music (${{ matrix.variant }})
+            org.opencontainers.image.title=Split My Music (${{ matrix.image }} ${{ matrix.variant }})
             org.opencontainers.image.description=Self-hosted AI vocal, music and instrument separation
             org.opencontainers.image.licenses=MIT
 
@@ -100,7 +120,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
 
       - name: Update Docker Hub description
-        if: matrix.variant == 'cpu' && steps.dh.outputs.enabled == 'true' && github.event_name == 'push'
+        if: matrix.image == 'frontend' && steps.dh.outputs.enabled == 'true' && github.event_name == 'push'
         uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}

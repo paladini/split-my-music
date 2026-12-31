@@ -4,19 +4,27 @@ Self-hosted web application that separates **vocals, music, drums, bass, guitar,
 
 Source code, documentation, and issue tracker: <https://github.com/paladini/split-my-music>
 
-## Quick Start (CPU — Tested & Ready)
+## Quick Start (CPU)
 
 ```bash
+docker network create split-my-music
 docker run -d \
-  --name split-my-music \
-  -p 7860:7860 \
+  --name split-my-music-api \
+  --network split-my-music \
+  --network-alias api \
   -v split-models:/data/models \
   -v split-jobs:/data/jobs \
+  --restart unless-stopped \
+  paladini/split-my-music-api:latest
+docker run -d \
+  --name split-my-music \
+  --network split-my-music \
+  -p 7860:3000 \
   --restart unless-stopped \
   paladini/split-my-music:latest
 ```
 
-Open `http://localhost:7860`. Models download once on first use (~50–80 MB for default models) and persist in `/data/models`.
+Open `http://localhost:7860`. The Next.js frontend server-renders pages and proxies API requests to the private FastAPI service. Models download once on first use (~50–80 MB for default models) and persist in `/data/models`.
 
 ## NVIDIA GPU
 
@@ -24,23 +32,27 @@ Requires an NVIDIA GPU, an NVIDIA host driver with CUDA 13 support (580 or newer
 
 ```bash
 docker run -d \
-  --name split-my-music \
+  --name split-my-music-api \
+  --network split-my-music \
+  --network-alias api \
   --gpus all \
-  -p 7860:7860 \
   -v split-models:/data/models \
   -v split-jobs:/data/jobs \
   --restart unless-stopped \
-  paladini/split-my-music:gpu
+  paladini/split-my-music-api:gpu
 ```
 
-> **Note:** The CPU image was built and smoke-tested locally; the GPU image is built via CI/CD from `Dockerfile.gpu` and has not yet been executed on physical NVIDIA hardware by the author. Apple Silicon, AMD, and Intel GPUs are not accelerated inside these Linux containers.
+Run the frontend image above on the same `split-my-music` network.
+
+> **Note:** The CPU Docker Compose stack is now two images: a Next.js frontend and a FastAPI backend. CI builds and smoke-tests the stack; GPU backend images are built via CI/CD and have not been executed on physical NVIDIA hardware. Apple Silicon, AMD, and Intel GPUs are not accelerated inside these Linux containers.
 
 ## Available Tags
 
-| Tag | Variant | Architecture |
+| Image | Tags | Role |
 | --- | --- | --- |
-| `latest`, `cpu`, `1.0.0`, `1.0` | CPU (`Dockerfile`) | `linux/amd64` |
-| `gpu`, `1.0.0-gpu`, `1.0-gpu` | NVIDIA CUDA 13.5 (`Dockerfile.gpu`) | `linux/amd64` |
+| `paladini/split-my-music` | `latest`, release version tags | Next.js SSR frontend |
+| `paladini/split-my-music-api` | `latest`, `cpu`, release version tags | FastAPI CPU backend |
+| `paladini/split-my-music-api` | `gpu`, `*-gpu` release tags | FastAPI NVIDIA backend |
 
 ## Configuration
 

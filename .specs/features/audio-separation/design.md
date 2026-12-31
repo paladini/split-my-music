@@ -84,10 +84,10 @@ flowchart LR
   - `JobManager.resolve_zip_file(job_id: str) -> tuple[Path, str]`
   - `JobManager.delete_job(job_id: str) -> None`
 
-### 6. FastAPI Application & Frontend (`src/api/routes.py`, `templates/index.html`, `static/`)
+### 6. FastAPI Application & Frontend (`src/api/routes.py`, `frontend/src/`)
 
 - **Purpose**: Serve the studio web interface, expose JSON job/config APIs, stream uploads safely, stream outputs with range/download headers, and render clear accessible states.
-- **Location**: `src/api/routes.py`, `templates/index.html`, `static/css/style.css`, `static/js/app.js`
+- **Location**: `src/api/routes.py`, `frontend/src/main.jsx`, `frontend/src/index.css`
 
 ---
 

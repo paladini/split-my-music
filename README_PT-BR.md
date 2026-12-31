@@ -11,7 +11,7 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981.svg)](LICENSE)
 
-[English](README.md) · [Docker Hub](https://hub.docker.com/r/paladini/split-my-music) · [Changelog](CHANGELOG.md) · [Segurança](SECURITY.md)
+[English](README.md) · [العربية](README_AR.md) · [Docker Hub](https://hub.docker.com/r/paladini/split-my-music) · [Changelog](CHANGELOG.md) · [Segurança](SECURITY.md)
 
 </div>
 
@@ -26,6 +26,7 @@ Tudo acontece localmente no seu servidor, computador pessoal, homelab ou NAS —
 ## Principais funcionalidades
 
 - **Linguagem simples, sem jargões:** escolha entre **Vocals & Music**, **Vocals, Drums, Bass & Other** ou **Full Band (6 Tracks)**, com opções avançadas recolhidas para quem quiser escolher modelos específicos.
+- **Lotes persistentes por pasta:** envie até 100 arquivos compatíveis (respeitando o limite total configurado), processe-os sequencialmente no servidor e retome pelo URL do lote após atualizar a página. Faixas concluídas podem ser baixadas individualmente ou em um único ZIP; arquivos com falha são informados separadamente.
 - **Opções fiéis ao modelo:** a interface mostra apenas as faixas que o modelo selecionado realmente produz.
 - **Etapas reais de processamento:** acompanhamento transparente (`Upload` → `Prepare audio` → `Get the AI model` → `Separate` → `Save files`), sem porcentagens inventadas.
 - **Player integrado e download em lote:** escute as faixas geradas na própria página e baixe individualmente ou em `.zip`.
@@ -42,11 +43,19 @@ Tudo acontece localmente no seu servidor, computador pessoal, homelab ou NAS —
 ### Opção A: Imagem pronta do Docker Hub
 
 ```bash
+docker network create split-my-music
 docker run -d \
-  --name split-my-music \
-  -p 7860:7860 \
+  --name split-my-music-api \
+  --network split-my-music \
+  --network-alias api \
   -v split-models:/data/models \
   -v split-jobs:/data/jobs \
+  --restart unless-stopped \
+  paladini/split-my-music-api:latest
+docker run -d \
+  --name split-my-music \
+  --network split-my-music \
+  -p 7860:3000 \
   --restart unless-stopped \
   paladini/split-my-music:latest
 ```
@@ -59,7 +68,7 @@ cd split-my-music
 docker compose up -d
 ```
 
-Acesse <http://localhost:7860>. Na primeira execução de um modelo, ele é baixado uma única vez (~50–80 MB para os modelos padrão) para o volume `model-cache`. Os resultados ficam em `./data/jobs` e são removidos automaticamente após 24 horas.
+Acesse <http://localhost:7860>. O frontend Next.js renderiza as páginas no servidor e encaminha as chamadas da API para o serviço FastAPI privado. Na primeira execução de um modelo, ele é baixado uma única vez (~50–80 MB para os modelos padrão) para o volume `model-cache`. Os resultados ficam em `./data/jobs` e são removidos automaticamente após 24 horas.
 
 ---
 
@@ -76,26 +85,29 @@ Acesse <http://localhost:7860>. Na primeira execução de um modelo, ele é baix
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
 
-O arquivo `docker-compose.gpu.yml` **substitui** o serviço CPU no mesmo nome e porta (`7860`), garantindo que CPU e GPU nunca sejam iniciados simultaneamente na mesma porta.
+O override GPU troca a imagem do serviço de API pelo backend GPU. O frontend Next.js permanece igual e é o único serviço que publica a porta `7860`.
 
-Ou execute diretamente a tag GPU:
+Para executar diretamente a imagem do backend GPU:
 
 ```bash
 docker run -d \
-  --name split-my-music \
+  --name split-my-music-api \
+  --network split-my-music \
+  --network-alias api \
   --gpus all \
-  -p 7860:7860 \
   -v split-models:/data/models \
   -v split-jobs:/data/jobs \
   --restart unless-stopped \
-  paladini/split-my-music:gpu
+  paladini/split-my-music-api:gpu
 ```
+
+Execute também a imagem de frontend do início rápido na mesma rede `split-my-music`.
 
 Modelos prontos para **TrueNAS SCALE / NAS** estão em [`deploy/truenas/`](deploy/truenas/).
 
 > [!NOTE]
 > **Status honesto de validação:**
-> - **CPU e contêiner Docker CPU:** construídos e validados ponta a ponta — a imagem CPU (`paladini/split-my-music:latest`) passou no `HEALTHCHECK`, `/health` e `/api/config`, e a separação real em CPU com `UVR-MDX-NET-Inst_HQ_3.onnx` mais o fluxo completo no navegador foram executados com sucesso.
+> - **Processamento de áudio em CPU:** a separação real com `UVR-MDX-NET-Inst_HQ_3.onnx` já foi verificada. A nova stack de contêineres Next.js + FastAPI ainda não foi executada localmente; o CI agora a compila e testa.
 > - **GPU NVIDIA:** `Dockerfile.gpu` e `docker-compose.gpu.yml` foram validados com `docker compose config` e integrados ao CI/CD, mas **ainda não foram executados em hardware NVIDIA físico** pelo autor.
 > - **Apple Silicon / AMD / Intel dentro do Docker:** não possuem aceleração nestes contêineres Linux.
 
@@ -143,11 +155,14 @@ Os tamanhos acima referem-se aos arquivos nos repositórios de origem na data de
 | `SPLIT_MAX_DURATION_MINUTES` | `20` | Duração máxima do áudio (minutos) |
 | `SPLIT_MAX_CONCURRENT_JOBS` | `1` | Separações simultâneas (`1` evita esgotar RAM/VRAM) |
 | `SPLIT_MAX_QUEUE_SIZE` | `5` | Tamanho máximo da fila antes de responder HTTP `429` |
+| `NEXT_PROXY_CLIENT_MAX_BODY_SIZE` | `1100mb` | Tamanho máximo do corpo de requisição bufferizado pelo Next.js (definido ao compilar o frontend) |
 | `SPLIT_MIN_FREE_DISK_MB` | `500` | Espaço mínimo livre em disco (+ tamanho do modelo se não baixado) |
 | `SPLIT_RETENTION_HOURS` | `24` | Horas de retenção dos resultados concluídos |
 | `SPLIT_MAX_STORED_JOBS` | `20` | Limite máximo de trabalhos finalizados mantidos em disco |
 | `SPLIT_CHUNK_DURATION_SECONDS` | `300` | Janela de fatiamento para arquivos longos |
 | `SPLIT_LOG_LEVEL` | `INFO` | Nível de logs (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+
+O valor padrão de `NEXT_PROXY_CLIENT_MAX_BODY_SIZE` cobre o limite padrão de upload de pastas (`SPLIT_MAX_UPLOAD_MB` × `SPLIT_MAX_QUEUE_SIZE`) e o overhead do multipart. Se aumentar qualquer um desses limites do backend, aumente esse valor e compile o frontend novamente. O Next.js mantém os corpos das requisições encaminhadas em memória, então limites maiores aumentam o uso de memória por upload simultâneo.
 
 ---
 
@@ -173,20 +188,29 @@ Os tamanhos acima referem-se aos arquivos nos repositórios de origem na data de
 
 ## Desenvolvimento e Testes
 
-Requer **Python 3.12** e **FFmpeg** (`ffmpeg` + `ffprobe` no `PATH`).
+Requer **Python 3.12**, **[uv](https://docs.astral.sh/uv/)** e **FFmpeg** (`ffmpeg` + `ffprobe` no `PATH`).
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt    # Windows: .venv\Scripts\pip install -r requirements.txt
-.venv/bin/python main.py                     # Windows: .venv\Scripts\python main.py
+uv python install 3.12
+uv sync --extra cpu --group dev
+uv run python main.py
 ```
 
+Em outro terminal:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Acesse <http://localhost:3000>. Por padrão, o frontend usa a API em `http://127.0.0.1:7860`; defina `API_ORIGIN` para outro endereço.
 Executar os testes:
 
 ```bash
-pytest -m "not real_model"   # Testes rápidos (23 testes unitários e de integração)
+pytest -m "not real_model"   # Testes rápidos (27 testes unitários e de integração)
 pytest -m real_model         # Baixa ~64 MB na 1ª execução e roda separação real em CPU (2 testes)
-pytest -v                    # Suíte completa (25 testes)
+pytest -v                    # Suíte completa (29 testes)
 ```
 
 ---

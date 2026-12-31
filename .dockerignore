@@ -9,3 +9,7 @@ tests
 docs
 deploy
 *.md
+frontend/node_modules
+frontend/dist
+frontend/.next
+frontend/.turbo

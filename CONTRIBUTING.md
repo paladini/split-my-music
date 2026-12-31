@@ -12,13 +12,23 @@ Thanks for helping! This project values **simplicity**, **honesty about what is 
 
 ## Setup
 
-Python 3.12 and FFmpeg are required.
+Python 3.12, [uv](https://docs.astral.sh/uv/), Node.js 22 with npm, and FFmpeg are required.
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python main.py
+uv python install 3.12
+uv sync --extra cpu --group dev
+uv run python main.py
 ```
+
+In a second terminal, start the Next.js frontend:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open <http://localhost:3000>. The frontend proxies API requests to the FastAPI backend at `http://127.0.0.1:7860` by default; set `API_ORIGIN` to use a different address. Verify the production build with `npm run build`.
 
 ## Tests
 

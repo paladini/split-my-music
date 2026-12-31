@@ -28,6 +28,26 @@ class _FakeEngine:
         return out
 
 
+class _SequentialFakeEngine(_FakeEngine):
+    def __init__(self, fail_on=()):
+        self.calls = []
+        self.active = 0
+        self.max_active = 0
+        self.fail_on = set(fail_on)
+
+    def run_separation(self, *, safe_base_name, **kwargs):
+        self.calls.append(safe_base_name)
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            time.sleep(0.1)
+            if safe_base_name in self.fail_on:
+                raise RuntimeError("simulated separation failure")
+            return super().run_separation(safe_base_name=safe_base_name, **kwargs)
+        finally:
+            self.active -= 1
+
+
 def _settings(tmp_path: Path, **kw) -> Settings:
     d = dict(base_dir=Path(__file__).resolve().parents[2], host="127.0.0.1", port=7860,
              model_cache_dir=tmp_path / "models", jobs_dir=tmp_path / "jobs", max_upload_mb=1,
@@ -59,14 +79,12 @@ def _wait(client, job_id):
     raise AssertionError("job did not finish")
 
 
-def test_health_config_and_index(client):
+def test_health_and_config(client):
     h = client.get("/health").json()
     assert h["status"] == "healthy" and "device" in h
     cfg = client.get("/api/config").json()
     assert {g["id"] for g in cfg["goals"]} == {"vocals_music", "four_instruments", "six_instruments"}
     assert cfg["limits"]["max_upload_mb"] == 1
-    page = client.get("/")
-    assert page.status_code == 200
 
 
 def test_full_flow_upload_poll_download_zip(client, tmp_path):
@@ -86,6 +104,93 @@ def test_full_flow_upload_poll_download_zip(client, tmp_path):
     z = tmp_path / "out.zip"
     z.write_bytes(zr.content)
     assert len(zipfile.ZipFile(z).namelist()) == 2
+
+
+def test_folder_batch_persists_inputs_and_returns_all_results_after_refresh(tmp_path):
+    engine = _SequentialFakeEngine()
+    app = create_app(settings=_settings(tmp_path), engine=engine)
+    first_audio = _wav(tmp_path / "first.wav")
+    second_audio = _wav(tmp_path / "second.wav")
+
+    with TestClient(app) as batch_client:
+        response = batch_client.post(
+            "/api/batches",
+            data={
+                "goal": "vocals_music",
+                "model": "uvr_mdx_inst_hq_3",
+                "outputs": "vocals,music",
+                "output_format": "wav",
+            },
+            files=[
+                ("files", ("first.wav", first_audio, "audio/wav")),
+                ("relative_paths", (None, "album/first.wav")),
+                ("files", ("second.wav", second_audio, "audio/wav")),
+                ("relative_paths", (None, "album/second.wav")),
+            ],
+        )
+        assert response.status_code == 202, response.text
+        job_id = response.json()["id"]
+        job_dir = tmp_path / "jobs" / job_id
+        assert len(list((job_dir / "input").iterdir())) == 2
+
+        batch = _wait(batch_client, job_id)
+        assert batch["kind"] == "batch"
+        assert batch["status"] == "completed"
+        assert [item["original_filename"] for item in batch["items"]] == [
+            "album/first.wav",
+            "album/second.wav",
+        ]
+        assert all(item["status"] == "completed" for item in batch["items"])
+        assert len(batch["files"]) == 4
+        assert engine.calls == ["0001_first", "0002_second"]
+        assert engine.max_active == 1
+        assert not (job_dir / "input").exists()
+
+        refreshed = batch_client.get(f"/api/jobs/{job_id}").json()
+        assert refreshed["kind"] == "batch"
+        assert len(refreshed["items"]) == 2
+        archive = batch_client.get(refreshed["zip_url"])
+        assert archive.status_code == 200
+        zip_path = tmp_path / "batch.zip"
+        zip_path.write_bytes(archive.content)
+        assert len(zipfile.ZipFile(zip_path).namelist()) == 4
+
+
+def test_folder_batch_rejects_traversal_paths_before_allocating_storage(client, tmp_path):
+    audio = _wav(tmp_path / "safe.wav")
+    response = client.post(
+        "/api/batches",
+        data={"relative_paths": "../escape.wav"},
+        files={"files": ("safe.wav", audio, "audio/wav")},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_FILE_PATH"
+    assert list((tmp_path / "jobs").iterdir()) == []
+
+
+def test_folder_batch_continues_after_a_file_processing_failure(tmp_path):
+    engine = _SequentialFakeEngine(fail_on={"0001_first"})
+    app = create_app(settings=_settings(tmp_path), engine=engine)
+    first_audio = _wav(tmp_path / "first.wav")
+    second_audio = _wav(tmp_path / "second.wav")
+
+    with TestClient(app) as batch_client:
+        response = batch_client.post(
+            "/api/batches",
+            data={"model": "uvr_mdx_inst_hq_3", "outputs": "vocals"},
+            files=[
+                ("files", ("first.wav", first_audio, "audio/wav")),
+                ("files", ("second.wav", second_audio, "audio/wav")),
+            ],
+        )
+        assert response.status_code == 202, response.text
+        batch = _wait(batch_client, response.json()["id"])
+
+    assert batch["status"] == "completed"
+    assert [item["status"] for item in batch["items"]] == ["failed", "completed"]
+    assert len(batch["files"]) == 1
+    assert engine.calls == ["0001_first", "0002_second"]
 
 
 def test_validation_errors(client, tmp_path):

@@ -1,16 +1,18 @@
 FROM python:3.12-slim AS builder
 
-ENV PIP_NO_CACHE_DIR=1
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
+ENV UV_LINK_MODE=copy
 # diffq has no Linux wheel and must be compiled.
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
-RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
 WORKDIR /build
-COPY requirements.txt .
+COPY pyproject.toml uv.lock ./
 # CPU-only PyTorch + torchvision together: avoids pulling mismatched CUDA torchvision wheels.
-RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu \
-    && pip install -r requirements.txt
+RUN uv sync --locked --no-dev --extra cpu --no-install-project \
+    && uv pip install torch torchvision --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu \
+    && uv pip install "audio-separator[cpu]>=0.49.1" --python .venv/bin/python \
+    && mv /build/.venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 
 FROM python:3.12-slim
 
@@ -31,8 +33,6 @@ COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
 COPY main.py ./
 COPY src ./src
-COPY static ./static
-COPY templates ./templates
 
 RUN mkdir -p /data/models /data/jobs
 VOLUME ["/data/models", "/data/jobs"]

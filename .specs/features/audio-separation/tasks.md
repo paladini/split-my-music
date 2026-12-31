@@ -110,8 +110,8 @@ T2 ──┼→ T4 [P] ─┼──→ T6
 ---
 
 ### T7: Build Accessible Studio Frontend
-**What**: Create `templates/index.html`, `static/css/style.css`, `static/js/app.js`, and `static/img/favicon.svg` with responsive layout, keyboard navigation, ARIA live regions, goal cards, dynamic track selection, advanced model panel, stage stepper, audio players, and error recovery controls.
-**Where**: `templates/index.html`, `static/css/style.css`, `static/js/app.js`, `static/img/favicon.svg`
+**What**: Create the React/Vite interface in `frontend/` with responsive layout, keyboard navigation, ARIA live regions, goal cards, dynamic track selection, advanced model panel, stage stepper, audio players, and error recovery controls.
+**Where**: `frontend/src/main.jsx`, `frontend/src/index.css`, `frontend/public/favicon.svg`
 **Depends on**: T6
 **Requirement**: SEP-01, SEP-03, SEP-04, SEP-10, SEP-11
 **Done when**:

@@ -14,25 +14,38 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-node@v6
         with:
-          python-version: "3.12"
-          cache: pip
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.14.0"
+          enable-cache: true
       - name: Install FFmpeg and libsndfile
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1
+      - name: Build Next.js frontend
+        run: |
+          cd frontend
+          npm ci
+          npm run build
       - name: Install dependencies (CPU PyTorch)
         run: |
-          python -m pip install --upgrade pip
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.txt
+          uv python install 3.12
+          uv sync --locked --extra cpu --group dev
+          uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - name: Unit and integration tests (fake engine)
-        run: pytest -m "not real_model" -v
+        run: uv run pytest -m "not real_model" -v
       - name: Real model test (downloads ~64 MB, CPU)
-        run: pytest -m real_model -v
+        run: uv run pytest -m real_model -v
       - name: Validate Compose files
         run: |
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.gpu.yml config --quiet
+          docker compose -f deploy/truenas/docker-compose.yml config --quiet
+          docker compose -f deploy/truenas/docker-compose.yml -f deploy/truenas/docker-compose.gpu.yml config --quiet
 
   docker-cpu:
     runs-on: ubuntu-latest
@@ -40,27 +53,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
-      - name: Build CPU image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: Dockerfile
-          load: true
-          tags: split-my-music:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Smoke test (health endpoint & imports)
+      - name: Build and run CPU stack
         run: |
-          docker run -d --name smm -p 7860:7860 split-my-music:ci
+          docker compose up -d --build
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:7860/health; then
-              docker exec smm python -c "import onnx2torch; from audio_separator.separator import Separator; print('Container imports OK')"
+            if curl -fsS http://127.0.0.1:7860/health >/dev/null \
+              && curl -fsS http://127.0.0.1:7860/api/config >/dev/null \
+              && curl -fsS http://127.0.0.1:7860/ | grep -q "Choose a song"; then
+              docker compose exec -T api python -c "import onnx2torch; from audio_separator.separator import Separator; print('Backend imports OK')"
               exit 0
             fi
             sleep 2
           done
-          docker logs smm
+          docker compose logs
           exit 1
+        env:
+          SPLIT_PUBLISH_PORT: 7860
+      - name: Stop CPU stack
+        if: always()
+        run: docker compose down
 
   docker-gpu-build:
     # Build only: GitHub runners have no NVIDIA GPU, so the GPU image is never run here.

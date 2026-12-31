@@ -11,7 +11,7 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981.svg)](LICENSE)
 
-[Português (Brasil)](README_PT-BR.md) · [Docker Hub](https://hub.docker.com/r/paladini/split-my-music) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[Português (Brasil)](README_PT-BR.md) · [العربية](README_AR.md) · [Docker Hub](https://hub.docker.com/r/paladini/split-my-music) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 </div>
 
@@ -27,7 +27,7 @@ Everything runs locally on your own computer, homelab, or NAS — **your audio f
 
 Running open-source music source separation models usually requires memorizing CLI flags, juggling PyTorch/CUDA/ONNX wheels, and guessing cryptic model filenames. Split My Music wraps that power into three calm steps:
 
-1. **Choose a song** — drag and drop MP3, WAV, FLAC, M4A, AAC, OGG, or OPUS files.
+1. **Choose a song or folder** — drag and drop one audio file, or switch to *Folder batch* to process supported files from a folder sequentially.
 2. **Pick what you want to separate** — *Vocals & Music*, *Vocals, Drums, Bass & Other*, or *Full Band (6 Tracks)*.
 3. **Listen & download** — preview every track in-browser and export lossless (`WAV`, `FLAC`) or `MP3` (320 kbps), individually or as a `.zip`.
 
@@ -41,20 +41,29 @@ Running open-source music source separation models usually requires memorizing C
 - **Persistent model cache** — models download once into a persistent Docker volume (`/data/models`) and stay cached across restarts and updates.
 - **Fidelity preservation** — mono inputs stay mono, stereo stays stereo, multi-channel (>2ch) inputs safely downmix before inference, and input sample rates are preserved (MP3 uses the nearest MPEG-supported rate).
 - **Resilient job handling** — bounded concurrency (`1` active job by default) prevents RAM/VRAM exhaustion, disk-space checks fail fast before exhausting storage, interrupted jobs recover cleanly after restarts, and expired results clean up automatically.
-- **Accessible & lightweight UI** — vanilla HTML, CSS, and ES6 JavaScript with keyboard navigation, ARIA live regions, responsive layout, and zero Node/Webpack frontend overhead.
+- **Server-rendered Next.js UI** — App Router pages are server-rendered at `/` and `/jobs/:jobId`; job URLs reload directly, and the React UI hydrates for uploads and live progress.
+- **Persistent folder batches** — upload up to 100 supported files (within the configured total upload limit), process them sequentially on the server, and return to the batch URL after a refresh. Successful tracks are available individually and in one ZIP; failed files are reported separately.
 
 ---
 
 ## Quick Start (Docker — CPU)
 
-### Option A: Pre-built image from Docker Hub
+### Option A: Pre-built images from Docker Hub
 
 ```bash
+docker network create split-my-music
 docker run -d \
-  --name split-my-music \
-  -p 7860:7860 \
+  --name split-my-music-api \
+  --network split-my-music \
+  --network-alias api \
   -v split-models:/data/models \
   -v split-jobs:/data/jobs \
+  --restart unless-stopped \
+  paladini/split-my-music-api:latest
+docker run -d \
+  --name split-my-music \
+  --network split-my-music \
+  -p 7860:3000 \
   --restart unless-stopped \
   paladini/split-my-music:latest
 ```
@@ -67,7 +76,7 @@ cd split-my-music
 docker compose up -d
 ```
 
-Open <http://localhost:7860>. The first time you run a model, it downloads once (~50–80 MB for default models) into the persistent `model-cache` volume. Generated tracks appear under `./data/jobs` and expire automatically after 24 hours.
+Open <http://localhost:7860>. The Next.js frontend renders pages and proxies API requests to the private FastAPI service. The first time you run a model, it downloads once (~50–80 MB for default models) into the persistent `model-cache` volume. Generated tracks appear under `./data/jobs` and expire automatically after 24 hours.
 
 ---
 
@@ -84,26 +93,29 @@ Open <http://localhost:7860>. The first time you run a model, it downloads once 
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
 
-The GPU override **replaces** the CPU service in place so only one container ever binds port `7860`. Never start both CPU and GPU containers on the same port simultaneously.
+The GPU override switches the API service to the GPU image; the Next.js frontend remains unchanged. Only the frontend publishes port `7860`.
 
 Or run the GPU tag directly:
 
 ```bash
 docker run -d \
-  --name split-my-music \
+  --name split-my-music-api \
+  --network split-my-music \
+  --network-alias api \
   --gpus all \
-  -p 7860:7860 \
   -v split-models:/data/models \
   -v split-jobs:/data/jobs \
   --restart unless-stopped \
-  paladini/split-my-music:gpu
+  paladini/split-my-music-api:gpu
 ```
+
+Run the frontend image from Option A on the same `split-my-music` network to access the GPU backend.
 
 Templates for **TrueNAS SCALE / NAS** setups are available under [`deploy/truenas/`](deploy/truenas/).
 
 > [!NOTE]
 > **Verification Status (CPU vs. GPU):**
-> - **CPU & CPU Docker Container:** Tested end-to-end — `Dockerfile` built (`paladini/split-my-music:latest`), container passed Docker `HEALTHCHECK` (`/health` and `/api/config`), and real CPU separation with `UVR-MDX-NET-Inst_HQ_3.onnx` plus the live web UI walkthrough succeeded.
+> - **CPU audio processing:** real separation with `UVR-MDX-NET-Inst_HQ_3.onnx` was previously verified. The new Next.js + FastAPI container stack has not been run locally yet; CI now builds and smoke-tests it.
 > - **NVIDIA GPU:** `Dockerfile.gpu` and `docker-compose.gpu.yml` were validated with `docker compose config` and configured in GitHub Actions, **but have not yet been executed on physical NVIDIA GPU hardware** by the author. Please open an issue if you hit CUDA/driver edge cases.
 > - **Apple Silicon / AMD / Intel GPUs inside Docker:** Not supported or accelerated inside these Linux containers.
 
@@ -165,11 +177,14 @@ Download sizes reflect upstream release assets at the time of writing. Speed and
 | `SPLIT_MAX_DURATION_MINUTES` | `20` | Maximum input audio duration (minutes) |
 | `SPLIT_MAX_CONCURRENT_JOBS` | `1` | Simultaneous separation workers (`1` prevents OOM) |
 | `SPLIT_MAX_QUEUE_SIZE` | `5` | Maximum waiting jobs before returning HTTP `429` |
+| `NEXT_PROXY_CLIENT_MAX_BODY_SIZE` | `1100mb` | Next.js maximum buffered request body for uploads (set at frontend build time) |
 | `SPLIT_MIN_FREE_DISK_MB` | `500` | Minimum free disk space required (+ uncached model size) |
 | `SPLIT_RETENTION_HOURS` | `24` | Hours to keep finished jobs before cleanup |
 | `SPLIT_MAX_STORED_JOBS` | `20` | Maximum finished jobs retained on disk |
 | `SPLIT_CHUNK_DURATION_SECONDS` | `300` | Chunk window passed to `python-audio-separator` for long audio |
 | `SPLIT_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+
+The default `NEXT_PROXY_CLIENT_MAX_BODY_SIZE` covers the default folder-upload allowance (`SPLIT_MAX_UPLOAD_MB` × `SPLIT_MAX_QUEUE_SIZE`) plus multipart overhead. If you raise either backend limit, increase this value and rebuild the frontend. Next.js buffers proxied request bodies in memory, so larger limits increase memory use per simultaneous upload.
 
 ---
 
@@ -225,20 +240,30 @@ flowchart LR
 
 ## Development & Testing
 
-Requirements: **Python 3.12** and **FFmpeg** (`ffmpeg` + `ffprobe` on `PATH`).
+Requirements: **Python 3.12**, **[uv](https://docs.astral.sh/uv/)**, **Node.js 22**, and **FFmpeg** (`ffmpeg` + `ffprobe` on `PATH`).
 
+Start the FastAPI backend in one terminal:
 ```bash
-python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt    # Windows: .venv\Scripts\pip install -r requirements.txt
-.venv/bin/python main.py                     # Windows: .venv\Scripts\python main.py
+uv python install 3.12
+uv sync --extra cpu --group dev
+uv run python main.py
 ```
+
+Start the Next.js frontend in another terminal:
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open <http://localhost:3000>. The frontend reads and proxies the API at `http://127.0.0.1:7860` by default. Set `API_ORIGIN` in your development environment if the backend is elsewhere. For a custom container backend address, set it as a Compose build argument too, then rebuild the frontend.
 
 Run the test suite:
 
 ```bash
-pytest -m "not real_model"   # Fast unit + API/recovery integration tests (23 tests)
+pytest -m "not real_model"   # Fast unit + API/recovery integration tests (27 tests)
 pytest -m real_model         # Downloads ~64 MB on first run and tests real CPU separation (2 tests)
-pytest -v                    # Complete test suite (25 tests)
+pytest -v                    # Complete test suite (29 tests)
 ```
 
 ---
